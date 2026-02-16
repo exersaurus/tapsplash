@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>TapSplash!</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      overflow: hidden;
+      background: #06061a;
+      touch-action: none;
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    canvas {
+      display: block;
+      width: 100%; height: 100%;
+    }
+    #fs-btn {
+      position: fixed;
+      top: 12px; right: 12px;
+      background: rgba(255,255,255,0.1);
+      border: 1px solid rgba(255,255,255,0.2);
+      color: rgba(255,255,255,0.6);
+      font-size: 18px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      z-index: 10;
+      transition: opacity 0.5s, background 0.3s;
+      backdrop-filter: blur(4px);
+      line-height: 1;
+    }
+    #fs-btn:hover { background: rgba(255,255,255,0.25); color: white; }
+    #fs-btn.hidden { opacity: 0; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <button id="fs-btn" title="Fullscreen">&#x26F6;</button>
+<script>
+// ============================================================
+// CANVAS SETUP
+// ============================================================
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let W, H;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ============================================================
+// CONSTANTS
+// ============================================================
+const PI2 = Math.PI * 2;
+const SHAPE = { CIRCLE: 0, STAR: 1, RING: 2, CONFETTI: 3 };
+const MAX_PARTICLES = 600;
+
+// ============================================================
+// AUDIO ENGINE
+// ============================================================
+class AudioEngine {
+  constructor() {
+    this.ctx = null;
+    this.ready = false;
+  }
+
+  init() {
+    if (this.ready) {
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+      return;
+    }
+    this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    this.ready = true;
+  }
+
+  // Quick cheerful pop for taps
+  playTapPop(hue) {
+    this.init();
+    const c = this.ctx, now = c.currentTime;
+    const freq = 400 + (hue / 360) * 600;
+
+    // Noise burst
+    const len = c.sampleRate * 0.08;
+    const buf = c.createBuffer(1, len, c.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 4);
+    const src = c.createBufferSource();
+    src.buffer = buf;
+    const bp = c.createBiquadFilter();
+    bp.type = 'bandpass'; bp.frequency.value = freq; bp.Q.value = 2;
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.35, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    src.connect(bp); bp.connect(g); g.connect(c.destination);
+    src.start(now); src.stop(now + 0.12);
+
+    // Pitched tone
+    const osc = c.createOscillator();
+    osc.type = 'sine'; osc.frequency.value = freq;
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.4, now + 0.12);
+    const og = c.createGain();
+    og.gain.setValueAtTime(0.25, now);
+    og.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    osc.connect(og); og.connect(c.destination);
+    osc.start(now); osc.stop(now + 0.15);
+
+    // Bell overtone
+    const bell = c.createOscillator();
+    bell.type = 'triangle'; bell.frequency.value = freq * 2.5;
+    const bg = c.createGain();
+    bg.gain.setValueAtTime(0.08, now);
+    bg.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    bell.connect(bg); bg.connect(c.destination);
+    bell.start(now); bell.stop(now + 0.25);
+  }
+
+  // Big dramatic pop for burst bubbles
+  playBigPop(size) {
+    this.init();
+    const c = this.ctx, now = c.currentTime;
+    const vol = 0.2 + size * 0.15;
+
+    // Noise explosion
+    const len = c.sampleRate * 0.2;
+    const buf = c.createBuffer(1, len, c.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
+    const src = c.createBufferSource();
+    src.buffer = buf;
+    const lp = c.createBiquadFilter();
+    lp.type = 'lowpass'; lp.frequency.value = 2000 + size * 1000;
+    const g = c.createGain();
+    g.gain.setValueAtTime(vol, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+    src.connect(lp); lp.connect(g); g.connect(c.destination);
+    src.start(now); src.stop(now + 0.3);
+
+    // Low thump
+    const osc = c.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(150 + size * 80, now);
+    osc.frequency.exponentialRampToValueAtTime(40, now + 0.15);
+    const og = c.createGain();
+    og.gain.setValueAtTime(vol * 0.8, now);
+    og.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    osc.connect(og); og.connect(c.destination);
+    osc.start(now); osc.stop(now + 0.2);
+
+    // Sparkle sweep
+    const sw = c.createOscillator();
+    sw.type = 'sine';
+    sw.frequency.setValueAtTime(800, now);
+    sw.frequency.exponentialRampToValueAtTime(2400, now + 0.1);
+    sw.frequency.exponentialRampToValueAtTime(600, now + 0.3);
+    const sg = c.createGain();
+    sg.gain.setValueAtTime(0.08, now);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+    sw.connect(sg); sg.connect(c.destination);
+    sw.start(now); sw.stop(now + 0.4);
+  }
+
+  // Growing bubble sound — returns controller
+  startGrow() {
+    this.init();
+    const c = this.ctx, now = c.currentTime;
+
+    const osc = c.createOscillator();
+    osc.type = 'sine'; osc.frequency.value = 180;
+    const osc2 = c.createOscillator();
+    osc2.type = 'triangle'; osc2.frequency.value = 360;
+    const lfo = c.createOscillator();
+    lfo.type = 'sine'; lfo.frequency.value = 4;
+    const lfoG = c.createGain(); lfoG.gain.value = 6;
+    lfo.connect(lfoG); lfoG.connect(osc.frequency);
+
+    const g1 = c.createGain(); g1.gain.value = 0.10;
+    const g2 = c.createGain(); g2.gain.value = 0.04;
+    const master = c.createGain(); master.gain.value = 1;
+
+    osc.connect(g1); osc2.connect(g2);
+    g1.connect(master); g2.connect(master);
+    master.connect(c.destination);
+    osc.start(now); osc2.start(now); lfo.start(now);
+
+    let stopped = false;
+    return {
+      update(progress) {
+        if (stopped) return;
+        osc.frequency.value = 180 + progress * 520;
+        osc2.frequency.value = 360 + progress * 640;
+        lfo.frequency.value = 4 + progress * 14;
+        lfoG.gain.value = 6 + progress * 25;
+        g1.gain.value = 0.10 + progress * 0.06;
+      },
+      stop() {
+        if (stopped) return;
+        stopped = true;
+        const t = c.currentTime;
+        master.gain.setValueAtTime(master.gain.value, t);
+        master.gain.linearRampToValueAtTime(0, t + 0.04);
+        setTimeout(() => {
+          try { osc.stop(); osc2.stop(); lfo.stop(); } catch(e) {}
+        }, 80);
+      }
+    };
+  }
+
+  // Musical note for keyboard presses (pentatonic bell)
+  playNote(freq, hue) {
+    this.init();
+    const c = this.ctx, now = c.currentTime;
+
+    const osc = c.createOscillator();
+    osc.type = 'sine'; osc.frequency.value = freq;
+    const osc2 = c.createOscillator();
+    osc2.type = 'triangle'; osc2.frequency.value = freq * 2;
+    const osc3 = c.createOscillator();
+    osc3.type = 'sine'; osc3.frequency.value = freq * 3;
+
+    const g1 = c.createGain();
+    g1.gain.setValueAtTime(0.25, now);
+    g1.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+    const g2 = c.createGain();
+    g2.gain.setValueAtTime(0.1, now);
+    g2.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+    const g3 = c.createGain();
+    g3.gain.setValueAtTime(0.04, now);
+    g3.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+
+    osc.connect(g1); osc2.connect(g2); osc3.connect(g3);
+    g1.connect(c.destination); g2.connect(c.destination); g3.connect(c.destination);
+    osc.start(now); osc2.start(now); osc3.start(now);
+    osc.stop(now + 0.7); osc2.stop(now + 0.5); osc3.stop(now + 0.3);
+  }
+
+}
+
+const audio = new AudioEngine();
+
+// ============================================================
+// KEYBOARD → COLOR + NOTE MAPPING (Pentatonic scale)
+// ============================================================
+const PENTATONIC = [0, 2, 4, 7, 9]; // C D E G A semitones
+const BASE_FREQ = 261.63; // C4
+function semitonesToFreq(st) { return BASE_FREQ * Math.pow(2, st / 12); }
+
+const KEY_ORDER = '1234567890qwertyuiopasdfghjklzxcvbnm';
+const keyMap = {};
+KEY_ORDER.split('').forEach((key, i) => {
+  const octave = Math.floor(i / 5);
+  const note = i % 5;
+  const semitones = PENTATONIC[note] + (octave - 1) * 12;
+  const hue = (i / KEY_ORDER.length) * 360;
+  keyMap[key] = { freq: semitonesToFreq(semitones), hue, color: `hsl(${hue}, 85%, 60%)` };
+});
+
+// ============================================================
+// UTILITY
+// ============================================================
+function randRange(min, max) { return min + Math.random() * (max - min); }
+function randInt(min, max) { return Math.floor(randRange(min, max + 1)); }
+
+function drawStar(cx, cy, r, rot) {
+  ctx.beginPath();
+  for (let i = 0; i < 5; i++) {
+    const a = rot + (i * PI2 / 5) - Math.PI / 2;
+    const ia = a + PI2 / 10;
+    if (i === 0) ctx.moveTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+    else ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+    ctx.lineTo(cx + Math.cos(ia) * r * 0.4, cy + Math.sin(ia) * r * 0.4);
+  }
+  ctx.closePath();
+}
+
+// ============================================================
+// PARTICLES
+// ============================================================
+const particles = [];
+
+function spawnParticle(x, y, hue, vx, vy, size, life, shape) {
+  if (particles.length >= MAX_PARTICLES) particles.shift();
+  particles.push({
+    x, y, vx, vy, hue, size,
+    life, maxLife: life,
+    shape: shape || SHAPE.CIRCLE,
+    rot: Math.random() * PI2,
+    rotSpeed: randRange(-5, 5),
+    gravity: shape === SHAPE.CONFETTI ? 120 : 60
+  });
+}
+
+function spawnBurst(x, y, hue, count, speed, sizeRange, lifeRange) {
+  for (let i = 0; i < count; i++) {
+    const angle = PI2 * (i / count) + randRange(-0.3, 0.3);
+    const spd = randRange(speed * 0.5, speed * 1.5);
+    const shapes = [SHAPE.CIRCLE, SHAPE.CIRCLE, SHAPE.STAR, SHAPE.CONFETTI];
+    spawnParticle(
+      x + randRange(-3, 3), y + randRange(-3, 3),
+      (hue + randRange(-30, 30) + 360) % 360,
+      Math.cos(angle) * spd, Math.sin(angle) * spd,
+      randRange(sizeRange[0], sizeRange[1]),
+      randRange(lifeRange[0], lifeRange[1]),
+      shapes[randInt(0, shapes.length - 1)]
+    );
+  }
+}
+
+function spawnRing(x, y, hue) {
+  // Expanding rainbow ring effect
+  rings.push({ x, y, hue, radius: 10, maxRadius: Math.max(W, H) * 0.6, life: 1 });
+}
+
+function spawnConfetti(count) {
+  for (let i = 0; i < count; i++) {
+    spawnParticle(
+      randRange(0, W), randRange(-50, -10),
+      randRange(0, 360),
+      randRange(-30, 30), randRange(50, 200),
+      randRange(4, 8), randRange(2, 4),
+      SHAPE.CONFETTI
+    );
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += p.gravity * dt;
+    p.vx *= 0.99;
+    p.rot += p.rotSpeed * dt;
+    p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); }
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    const alpha = Math.max(0, p.life / p.maxLife);
+    const col = `hsla(${p.hue}, 85%, 60%, ${alpha})`;
+    ctx.fillStyle = col;
+    ctx.strokeStyle = col;
+
+    switch (p.shape) {
+      case SHAPE.CIRCLE:
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size * alpha, 0, PI2);
+        ctx.fill();
+        break;
+      case SHAPE.STAR:
+        ctx.save();
+        drawStar(p.x, p.y, p.size * (0.5 + alpha * 0.5), p.rot);
+        ctx.fill();
+        ctx.restore();
+        break;
+      case SHAPE.RING:
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, PI2);
+        ctx.lineWidth = 2 * alpha;
+        ctx.stroke();
+        break;
+      case SHAPE.CONFETTI:
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2);
+        ctx.restore();
+        break;
+    }
+  }
+}
+
+// ============================================================
+// EXPANDING RINGS
+// ============================================================
+const rings = [];
+
+function updateRings(dt) {
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i];
+    r.radius += (r.maxRadius - r.radius) * dt * 3;
+    r.life -= dt * 1.5;
+    if (r.life <= 0) rings.splice(i, 1);
+  }
+}
+
+function drawRings() {
+  for (const r of rings) {
+    const alpha = r.life * 0.5;
+    // Rainbow ring - cycle hue around circumference
+    ctx.save();
+    ctx.lineWidth = 4 * r.life;
+    for (let a = 0; a < PI2; a += 0.15) {
+      const segHue = (r.hue + (a / PI2) * 360) % 360;
+      ctx.strokeStyle = `hsla(${segHue}, 90%, 65%, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, r.radius, a, a + 0.2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+// ============================================================
+// BUBBLES (growing on hold)
+// ============================================================
+const activeBubbles = new Map(); // pointerId -> bubble
+
+const GROW_SOUND_DELAY = 1; // seconds before grow sound starts
+
+function createBubble(id, x, y, hue) {
+  const maxTime = randRange(3, 7);
+  const maxRadius = Math.min(W, H) * 0.28;
+  return {
+    id, x, y, hue,
+    age: 0,
+    maxTime,
+    maxRadius,
+    radius: 12,
+    growSound: null, // started after delay
+    popped: false,
+    shimmerOffset: Math.random() * PI2
+  };
+}
+
+function updateBubbles(dt) {
+  for (const [id, b] of activeBubbles) {
+    b.age += dt;
+    const progress = Math.min(b.age / b.maxTime, 1);
+
+    // Ease-out growth
+    b.radius = 12 + b.maxRadius * (1 - Math.pow(1 - progress, 2.5));
+
+    // Start grow sound after delay
+    if (!b.growSound && b.age >= GROW_SOUND_DELAY) {
+      b.growSound = audio.startGrow();
+    }
+
+    // Update sound
+    if (b.growSound) b.growSound.update(progress);
+
+    // Spawn orbiting sparkles
+    if (Math.random() < 0.3 + progress * 0.5) {
+      const angle = Math.random() * PI2;
+      const dist = b.radius + randRange(5, 15);
+      spawnParticle(
+        b.x + Math.cos(angle) * dist,
+        b.y + Math.sin(angle) * dist,
+        (b.hue + randRange(-40, 40) + 360) % 360,
+        Math.cos(angle) * 15, Math.sin(angle) * 15,
+        randRange(1.5, 3), randRange(0.3, 0.7),
+        SHAPE.CIRCLE
+      );
+    }
+
+    // Auto-pop when time's up
+    if (b.age >= b.maxTime) {
+      popBubble(id);
+    }
+  }
+}
+
+function popBubble(id) {
+  const b = activeBubbles.get(id);
+  if (!b || b.popped) return;
+  b.popped = true;
+  if (b.growSound) b.growSound.stop();
+
+  const progress = Math.min(b.age / b.maxTime, 1);
+  const size = progress; // 0 = tiny, 1 = max
+
+  // Pop sound scales with size
+  audio.playBigPop(size);
+
+  // Particles — more for bigger bubbles
+  const count = Math.floor(20 + size * 60);
+  const speed = 100 + size * 250;
+  spawnBurst(b.x, b.y, b.hue, count, speed, [3, 8 + size * 6], [0.5, 1.5 + size]);
+
+  // Rainbow ring for big bubbles
+  if (size > 0.6) {
+    spawnRing(b.x, b.y, b.hue);
+  }
+
+  // Confetti for really big bubbles
+  if (size > 0.8) {
+    spawnConfetti(30);
+  }
+
+  // Screen shake for medium+ bubbles
+  if (size > 0.3) {
+    triggerShake(size * 12);
+  }
+
+  activeBubbles.delete(id);
+}
+
+function drawBubbles() {
+  for (const [, b] of activeBubbles) {
+    const progress = Math.min(b.age / b.maxTime, 1);
+    const nearPop = progress > 0.75;
+    const critical = progress > 0.9;
+
+    // Wobble
+    const wobbleAmt = nearPop ? (critical ? 10 : 5) : 2;
+    const wobbleSpd = nearPop ? (critical ? 18 : 10) : 5;
+    const wx = Math.sin(b.age * wobbleSpd) * wobbleAmt;
+    const wy = Math.cos(b.age * wobbleSpd * 0.7) * wobbleAmt;
+    const cx = b.x + wx;
+    const cy = b.y + wy;
+    const r = b.radius + Math.sin(b.age * 8) * (nearPop ? 4 : 1.5);
+
+    ctx.save();
+
+    // Glow
+    ctx.shadowColor = `hsl(${b.hue}, 85%, 60%)`;
+    ctx.shadowBlur = nearPop ? 35 : 18;
+
+    // Main bubble gradient
+    const baseAlpha = critical ? 0.45 + Math.sin(b.age * 25) * 0.15 : 0.6;
+    const grad = ctx.createRadialGradient(cx - r * 0.3, cy - r * 0.3, r * 0.05, cx, cy, r);
+    grad.addColorStop(0, `hsla(${b.hue}, 70%, 88%, ${baseAlpha + 0.2})`);
+    grad.addColorStop(0.4, `hsla(${b.hue}, 80%, 65%, ${baseAlpha})`);
+    grad.addColorStop(1, `hsla(${b.hue}, 85%, 45%, ${baseAlpha * 0.4})`);
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, PI2);
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Iridescent shimmer on edge
+    ctx.shadowBlur = 0;
+    const shimmerHue = (b.hue + b.age * 50 + b.shimmerOffset * 60) % 360;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, PI2);
+    ctx.strokeStyle = `hsla(${shimmerHue}, 90%, 70%, ${0.25 + progress * 0.15})`;
+    ctx.lineWidth = 2 + progress * 2;
+    ctx.stroke();
+
+    // Shine highlight
+    const shGrad = ctx.createRadialGradient(
+      cx - r * 0.35, cy - r * 0.35, 0,
+      cx - r * 0.35, cy - r * 0.35, r * 0.45
+    );
+    shGrad.addColorStop(0, `rgba(255, 255, 255, ${0.6 * baseAlpha})`);
+    shGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.beginPath();
+    ctx.arc(cx - r * 0.35, cy - r * 0.35, r * 0.45, 0, PI2);
+    ctx.fillStyle = shGrad;
+    ctx.fill();
+
+    // Small secondary shine
+    const sh2Grad = ctx.createRadialGradient(
+      cx + r * 0.2, cy + r * 0.25, 0,
+      cx + r * 0.2, cy + r * 0.25, r * 0.15
+    );
+    sh2Grad.addColorStop(0, `rgba(255, 255, 255, ${0.3 * baseAlpha})`);
+    sh2Grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.beginPath();
+    ctx.arc(cx + r * 0.2, cy + r * 0.25, r * 0.15, 0, PI2);
+    ctx.fillStyle = sh2Grad;
+    ctx.fill();
+
+    ctx.restore();
+  }
+}
+
+// ============================================================
+// SCREEN SHAKE
+// ============================================================
+let shakeAmount = 0;
+let shakeDecay = 0;
+
+function triggerShake(amount) {
+  shakeAmount = amount;
+  shakeDecay = amount;
+}
+
+function updateShake(dt) {
+  if (shakeDecay > 0) {
+    shakeDecay -= dt * 60;
+    if (shakeDecay < 0) shakeDecay = 0;
+  }
+}
+
+function applyShake() {
+  if (shakeDecay > 0) {
+    const dx = (Math.random() - 0.5) * shakeDecay;
+    const dy = (Math.random() - 0.5) * shakeDecay;
+    ctx.translate(dx, dy);
+  }
+}
+
+// ============================================================
+// BACKGROUND STARS
+// ============================================================
+const stars = [];
+for (let i = 0; i < 80; i++) {
+  stars.push({
+    x: Math.random() * 2000,
+    y: Math.random() * 2000,
+    size: randRange(0.5, 2),
+    twinkleSpeed: randRange(1, 4),
+    twinkleOffset: Math.random() * PI2,
+    hue: randRange(180, 280)
+  });
+}
+
+function drawStars(time) {
+  for (const s of stars) {
+    const sx = s.x % W;
+    const sy = s.y % H;
+    const alpha = 0.2 + 0.3 * Math.sin(time * s.twinkleSpeed + s.twinkleOffset);
+    ctx.fillStyle = `hsla(${s.hue}, 40%, 80%, ${alpha})`;
+    ctx.beginPath();
+    ctx.arc(sx, sy, s.size, 0, PI2);
+    ctx.fill();
+  }
+}
+
+// ============================================================
+// FLOATING BACKGROUND BUBBLES (ambient)
+// ============================================================
+const bgBubbles = [];
+for (let i = 0; i < 15; i++) {
+  bgBubbles.push({
+    x: Math.random() * 2000,
+    y: Math.random() * 2000,
+    r: randRange(8, 30),
+    speed: randRange(8, 25),
+    drift: randRange(-8, 8),
+    hue: randRange(0, 360),
+    phase: Math.random() * PI2
+  });
+}
+
+function updateBgBubbles(dt) {
+  for (const b of bgBubbles) {
+    b.y -= b.speed * dt;
+    b.x += Math.sin(b.phase + b.y * 0.01) * b.drift * dt;
+    if (b.y < -b.r * 2) {
+      b.y = H + b.r * 2;
+      b.x = Math.random() * W;
+      b.hue = randRange(0, 360);
+    }
+  }
+}
+
+function drawBgBubbles() {
+  for (const b of bgBubbles) {
+    const bx = ((b.x % W) + W) % W;
+    const by = b.y;
+    if (by < -40 || by > H + 40) continue;
+
+    ctx.save();
+    ctx.globalAlpha = 0.08;
+    const grad = ctx.createRadialGradient(bx - b.r * 0.2, by - b.r * 0.2, 0, bx, by, b.r);
+    grad.addColorStop(0, `hsla(${b.hue}, 60%, 75%, 0.3)`);
+    grad.addColorStop(1, `hsla(${b.hue}, 60%, 50%, 0.05)`);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(bx, by, b.r, 0, PI2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ============================================================
+// TITLE INTRO
+// ============================================================
+let introAlpha = 1;
+let introTime = 0;
+let interacted = false;
+
+function updateIntro(dt) {
+  introTime += dt;
+  if (interacted && introAlpha > 0) {
+    introAlpha -= dt * 2;
+    if (introAlpha < 0) introAlpha = 0;
+  }
+}
+
+function drawIntro() {
+  if (introAlpha <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = introAlpha;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  // Title
+  const bounce = Math.sin(introTime * 2) * 8;
+  ctx.font = `bold 52px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif`;
+  const titleY = H / 2 - 20 + bounce;
+
+  // Rainbow letters
+  const title = 'TapSplash!';
+  const totalW = ctx.measureText(title).width;
+  let cx = W / 2 - totalW / 2;
+  for (let i = 0; i < title.length; i++) {
+    const hue = (i / title.length) * 360 + introTime * 60;
+    ctx.fillStyle = `hsl(${hue % 360}, 85%, 65%)`;
+    ctx.shadowColor = `hsl(${hue % 360}, 85%, 50%)`;
+    ctx.shadowBlur = 15;
+    const charW = ctx.measureText(title[i]).width;
+    const charBounce = Math.sin(introTime * 3 + i * 0.5) * 5;
+    ctx.fillText(title[i], cx + charW / 2, titleY + charBounce);
+    cx += charW;
+  }
+
+  // Subtitle
+  ctx.shadowBlur = 0;
+  ctx.font = `24px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif`;
+  ctx.fillStyle = `rgba(255, 255, 255, ${introAlpha * 0.6})`;
+  const sub = introTime > 1.5 ? 'Tap anywhere to play!' : '';
+  if (sub) ctx.fillText(sub, W / 2, H / 2 + 40);
+
+  ctx.restore();
+}
+
+// ============================================================
+// TAP EFFECT (instant tap without hold)
+// ============================================================
+function tapEffect(x, y, hue) {
+  audio.playTapPop(hue);
+  spawnBurst(x, y, hue, randInt(15, 25), 150, [2, 6], [0.3, 0.8]);
+  triggerShake(3);
+}
+
+function keyEffect(x, y, hue, freq) {
+  audio.playNote(freq, hue);
+  // Star-heavy burst
+  const count = randInt(12, 20);
+  for (let i = 0; i < count; i++) {
+    const angle = PI2 * (i / count) + randRange(-0.2, 0.2);
+    const spd = randRange(60, 180);
+    spawnParticle(
+      x + randRange(-3, 3), y + randRange(-3, 3),
+      (hue + randRange(-15, 15) + 360) % 360,
+      Math.cos(angle) * spd, Math.sin(angle) * spd,
+      randRange(3, 7), randRange(0.4, 0.9),
+      i % 3 === 0 ? SHAPE.STAR : SHAPE.CIRCLE
+    );
+  }
+  triggerShake(2);
+}
+
+// ============================================================
+// INPUT HANDLING
+// ============================================================
+const pointerStartTimes = new Map();
+const TAP_THRESHOLD = 180; // ms — shorter than this = tap
+
+canvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  canvas.setPointerCapture(e.pointerId);
+  interacted = true;
+  audio.init();
+
+  const x = e.clientX;
+  const y = e.clientY;
+  const hue = Math.random() * 360;
+
+  pointerStartTimes.set(e.pointerId, { time: performance.now(), x, y });
+
+  // Start growing bubble
+  const bubble = createBubble(e.pointerId, x, y, hue);
+  activeBubbles.set(e.pointerId, bubble);
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  e.preventDefault();
+  const b = activeBubbles.get(e.pointerId);
+  if (b && !b.popped) {
+    b.x = e.clientX;
+    b.y = e.clientY;
+  }
+});
+
+canvas.addEventListener('pointerup', (e) => {
+  e.preventDefault();
+  const start = pointerStartTimes.get(e.pointerId);
+  const b = activeBubbles.get(e.pointerId);
+
+  if (b && !b.popped) {
+    const elapsed = performance.now() - (start ? start.time : 0);
+
+    if (elapsed < TAP_THRESHOLD && b.radius < 30) {
+      // Quick tap — do instant pop effect instead
+      if (b.growSound) b.growSound.stop();
+      activeBubbles.delete(e.pointerId);
+      tapEffect(e.clientX, e.clientY, b.hue);
+    } else {
+      // Was holding — pop the bubble
+      popBubble(e.pointerId);
+    }
+  }
+
+  pointerStartTimes.delete(e.pointerId);
+});
+
+canvas.addEventListener('pointercancel', (e) => {
+  const b = activeBubbles.get(e.pointerId);
+  if (b && !b.popped) {
+    popBubble(e.pointerId);
+  }
+  pointerStartTimes.delete(e.pointerId);
+});
+
+// Prevent context menu on long press
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// Keyboard input
+const activeKeys = new Set();
+
+document.addEventListener('keydown', (e) => {
+  if (e.repeat) return;
+  const key = e.key.toLowerCase();
+  if (activeKeys.has(key)) return;
+  activeKeys.add(key);
+  interacted = true;
+  audio.init();
+
+  const mapping = keyMap[key];
+  if (mapping) {
+    // Place effect at a consistent position based on key
+    const idx = KEY_ORDER.indexOf(key);
+    const cols = 10;
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    const x = W * 0.1 + (col / (cols - 1)) * W * 0.8;
+    const y = H * 0.25 + row * (H * 0.2);
+    keyEffect(x, y, mapping.hue, mapping.freq);
+  }
+});
+
+document.addEventListener('keyup', (e) => {
+  activeKeys.delete(e.key.toLowerCase());
+});
+
+// Spacebar = random tap in center area
+document.addEventListener('keydown', (e) => {
+  if (e.key === ' ' && !e.repeat) {
+    e.preventDefault();
+    interacted = true;
+    const x = W / 2 + randRange(-100, 100);
+    const y = H / 2 + randRange(-100, 100);
+    tapEffect(x, y, Math.random() * 360);
+  }
+});
+
+// ============================================================
+// FULLSCREEN BUTTON
+// ============================================================
+const fsBtn = document.getElementById('fs-btn');
+let fsTimeout;
+
+function showFsBtn() {
+  fsBtn.classList.remove('hidden');
+  clearTimeout(fsTimeout);
+  fsTimeout = setTimeout(() => fsBtn.classList.add('hidden'), 4000);
+}
+
+fsBtn.addEventListener('click', () => {
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen().catch(() => {});
+  } else {
+    document.exitFullscreen();
+  }
+});
+
+// Show button initially, then hide
+showFsBtn();
+canvas.addEventListener('pointerdown', () => { showFsBtn(); }, { passive: true });
+
+// ============================================================
+// BACKGROUND GRADIENT
+// ============================================================
+let bgHue = 240;
+
+function drawBackground(time) {
+  bgHue = (bgHue + 0.02) % 360;
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, `hsl(${bgHue}, 30%, 5%)`);
+  grad.addColorStop(1, `hsl(${(bgHue + 30) % 360}, 25%, 8%)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+}
+
+// ============================================================
+// MAIN LOOP
+// ============================================================
+let lastTime = performance.now();
+
+function frame(now) {
+  requestAnimationFrame(frame);
+
+  const dt = Math.min((now - lastTime) / 1000, 0.05); // cap dt
+  lastTime = now;
+  const time = now / 1000;
+
+  // Update
+  updateParticles(dt);
+  updateBubbles(dt);
+  updateRings(dt);
+  updateBgBubbles(dt);
+  updateShake(dt);
+  updateIntro(dt);
+
+  // Draw
+  ctx.save();
+
+  drawBackground(time);
+  applyShake();
+
+  drawStars(time);
+  drawBgBubbles();
+  drawRings();
+  drawBubbles();
+  drawParticles();
+  drawIntro();
+
+  ctx.restore();
+}
+
+requestAnimationFrame(frame);
+
+// Handle visibility change — pause audio gracefully
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    for (const [id, b] of activeBubbles) {
+      if (b.growSound) b.growSound.stop();
+    }
+    activeBubbles.clear();
+    pointerStartTimes.clear();
+  }
+});
+</script>
+</body>
+</html>
